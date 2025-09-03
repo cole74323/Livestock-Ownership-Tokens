@@ -11,6 +11,7 @@
 (define-constant err-same-gender (err u109))
 (define-constant err-too-young (err u110))
 (define-constant err-invalid-input (err u111))
+(define-constant err-batch-size-exceeded (err u112))
 
 (define-data-var token-id-nonce uint u1)
 (define-data-var contract-paused bool false)
@@ -392,4 +393,66 @@
 
 (define-read-only (get-token-uri (token-id uint))
     (ok none)
+)
+
+(define-public (batch-mint-livestock (animal-data (list
+    5
+    {
+        recipient: principal,
+        animal-type: (string-ascii 20),
+        breed: (string-ascii 30),
+        gender: (string-ascii 6),
+        weight: uint,
+    }
+)))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (<= (len animal-data) u5) err-batch-size-exceeded)
+        (asserts! (> (len animal-data) u0) err-invalid-input)
+        (ok (fold mint-single animal-data (list)))
+    )
+)
+
+(define-public (batch-list-for-sale (listing-data (list 5 {
+    token-id: uint,
+    price: uint,
+})))
+    (begin
+        (asserts! (<= (len listing-data) u5) err-batch-size-exceeded)
+        (asserts! (> (len listing-data) u0) err-invalid-input)
+        (ok (fold list-single listing-data (list)))
+    )
+)
+
+(define-private (mint-single
+        (data {
+            recipient: principal,
+            animal-type: (string-ascii 20),
+            breed: (string-ascii 30),
+            gender: (string-ascii 6),
+            weight: uint,
+        })
+        (acc (list 5 uint))
+    )
+    (match (mint-livestock (get recipient data) (get animal-type data) (get breed data)
+        (get gender data) (get weight data)
+    )
+        token-id (unwrap-panic (as-max-len? (append acc token-id) u5))
+        error-code
+        acc
+    )
+)
+
+(define-private (list-single
+        (data {
+            token-id: uint,
+            price: uint,
+        })
+        (acc (list 5 bool))
+    )
+    (match (list-for-sale (get token-id data) (get price data))
+        success (unwrap-panic (as-max-len? (append acc success) u5))
+        error-code
+        acc
+    )
 )
