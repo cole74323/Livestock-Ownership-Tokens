@@ -12,6 +12,12 @@
 (define-constant err-too-young (err u110))
 (define-constant err-invalid-input (err u111))
 (define-constant err-batch-size-exceeded (err u112))
+(define-constant err-insurance-exists (err u113))
+(define-constant err-insurance-not-found (err u114))
+(define-constant err-claim-too-early (err u115))
+(define-constant err-claim-already-made (err u116))
+(define-constant err-insurance-expired (err u117))
+(define-constant err-invalid-coverage (err u118))
 
 (define-data-var token-id-nonce uint u1)
 (define-data-var contract-paused bool false)
@@ -63,6 +69,36 @@
     uint
     principal
 )
+
+;; Insurance system maps
+(define-map insurance-policies
+    uint ;; token-id
+    {
+        policy-holder: principal,
+        coverage-amount: uint,
+        premium-paid: uint,
+        start-block: uint,
+        duration-blocks: uint,
+        policy-type: (string-ascii 20), ;; "basic", "comprehensive", "premium"
+        active: bool,
+    }
+)
+
+(define-map insurance-claims
+    uint ;; claim-id
+    {
+        token-id: uint,
+        claimant: principal,
+        claim-amount: uint,
+        claim-reason: (string-ascii 50),
+        claim-block: uint,
+        approved: bool,
+        processed: bool,
+    }
+)
+
+(define-data-var claim-id-nonce uint u1)
+(define-data-var insurance-fund uint u0)
 
 (define-public (mint-livestock
         (recipient principal)
@@ -454,5 +490,262 @@
         success (unwrap-panic (as-max-len? (append acc success) u5))
         error-code
         acc
+    )
+)
+
+;; Insurance System Functions
+
+(define-public (purchase-insurance
+        (token-id uint)
+        (policy-type (string-ascii 20))
+        (duration-blocks uint)
+    )
+    (let (
+            (token-data (unwrap! (map-get? tokens token-id) err-token-not-found))
+            (existing-policy (map-get? insurance-policies token-id))
+            (base-premium u100000) ;; Base premium in microSTX
+            (coverage-multiplier (if (is-eq policy-type "basic")
+                u2
+                (if (is-eq policy-type "comprehensive")
+                    u5
+                    u10 ;; premium type
+                )
+            ))
+            (premium-cost (* base-premium coverage-multiplier
+                (/ duration-blocks u52560) ;; Scale by years
+            ))
+            (coverage-amount (* (get weight token-data) coverage-multiplier u1000))
+        )
+        (asserts! (is-eq (get owner token-data) tx-sender) err-not-token-owner)
+        (asserts! (is-none existing-policy) err-insurance-exists)
+        (asserts! (> duration-blocks u0) err-invalid-input)
+        (asserts! (or (is-eq policy-type "basic")
+                     (or (is-eq policy-type "comprehensive")
+                         (is-eq policy-type "premium")))
+            err-invalid-input
+        )
+        
+        ;; Transfer premium to insurance fund
+        (try! (stx-transfer? premium-cost tx-sender (as-contract tx-sender)))
+        (var-set insurance-fund (+ (var-get insurance-fund) premium-cost))
+        
+        ;; Create insurance policy
+        (map-set insurance-policies token-id {
+            policy-holder: tx-sender,
+            coverage-amount: coverage-amount,
+            premium-paid: premium-cost,
+            start-block: stacks-block-height,
+            duration-blocks: duration-blocks,
+            policy-type: policy-type,
+            active: true,
+        })
+        
+        (ok {
+            token-id: token-id,
+            coverage-amount: coverage-amount,
+            premium-paid: premium-cost,
+        })
+    )
+)
+
+(define-public (file-insurance-claim
+        (token-id uint)
+        (claim-reason (string-ascii 50))
+        (requested-amount uint)
+    )
+    (let (
+            (token-data (unwrap! (map-get? tokens token-id) err-token-not-found))
+            (policy (unwrap! (map-get? insurance-policies token-id) err-insurance-not-found))
+            (current-claim-id (var-get claim-id-nonce))
+        )
+        (asserts! (is-eq (get owner token-data) tx-sender) err-not-token-owner)
+        (asserts! (get active policy) err-insurance-not-found)
+        (asserts! (<= (+ (get start-block policy) (get duration-blocks policy))
+                     stacks-block-height) err-insurance-expired)
+        (asserts! (<= requested-amount (get coverage-amount policy)) err-invalid-coverage)
+        (asserts! (> requested-amount u0) err-invalid-input)
+        
+        ;; Check if claim already exists for this token
+        (asserts! (is-none (get found (get-pending-claim token-id))) err-claim-already-made)
+        
+        ;; Create insurance claim
+        (map-set insurance-claims current-claim-id {
+            token-id: token-id,
+            claimant: tx-sender,
+            claim-amount: requested-amount,
+            claim-reason: claim-reason,
+            claim-block: stacks-block-height,
+            approved: false,
+            processed: false,
+        })
+        
+        (var-set claim-id-nonce (+ current-claim-id u1))
+        (ok current-claim-id)
+    )
+)
+
+(define-public (process-insurance-claim
+        (claim-id uint)
+        (approve bool)
+    )
+    (let ((claim (unwrap! (map-get? insurance-claims claim-id) err-token-not-found)))
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (not (get processed claim)) err-claim-already-made)
+        
+        (if approve
+            (begin
+                ;; Pay out claim from insurance fund
+                (let ((payout-amount (get claim-amount claim)))
+                    (asserts! (>= (var-get insurance-fund) payout-amount)
+                        err-insufficient-funds)
+                    (try! (as-contract (stx-transfer? payout-amount
+                        tx-sender (get claimant claim))))
+                    (var-set insurance-fund (- (var-get insurance-fund) payout-amount))
+                    
+                    ;; Deactivate insurance policy after claim
+                    (match (map-get? insurance-policies (get token-id claim))
+                        policy (map-set insurance-policies (get token-id claim)
+                            (merge policy { active: false }))
+                        false
+                    )
+                )
+            )
+            true ;; Claim denied, no payout
+        )
+        
+        ;; Mark claim as processed
+        (map-set insurance-claims claim-id
+            (merge claim {
+                approved: approve,
+                processed: true,
+            })
+        )
+        
+        (ok approve)
+    )
+)
+
+(define-public (renew-insurance-policy
+        (token-id uint)
+        (additional-duration uint)
+    )
+    (let (
+            (token-data (unwrap! (map-get? tokens token-id) err-token-not-found))
+            (policy (unwrap! (map-get? insurance-policies token-id) err-insurance-not-found))
+            (base-premium u100000)
+            (coverage-multiplier (if (is-eq (get policy-type policy) "basic")
+                u2
+                (if (is-eq (get policy-type policy) "comprehensive")
+                    u5
+                    u10
+                )
+            ))
+            (renewal-cost (* base-premium coverage-multiplier
+                (/ additional-duration u52560)
+            ))
+        )
+        (asserts! (is-eq (get policy-holder policy) tx-sender) err-not-token-owner)
+        (asserts! (get active policy) err-insurance-not-found)
+        (asserts! (> additional-duration u0) err-invalid-input)
+        
+        ;; Pay renewal premium
+        (try! (stx-transfer? renewal-cost tx-sender (as-contract tx-sender)))
+        (var-set insurance-fund (+ (var-get insurance-fund) renewal-cost))
+        
+        ;; Extend policy duration
+        (map-set insurance-policies token-id
+            (merge policy {
+                duration-blocks: (+ (get duration-blocks policy) additional-duration),
+                premium-paid: (+ (get premium-paid policy) renewal-cost),
+            })
+        )
+        
+        (ok true)
+    )
+)
+
+;; Insurance Read-Only Functions
+
+(define-read-only (get-insurance-policy (token-id uint))
+    (map-get? insurance-policies token-id)
+)
+
+(define-read-only (get-insurance-claim (claim-id uint))
+    (map-get? insurance-claims claim-id)
+)
+
+(define-read-only (get-insurance-fund-balance)
+    (var-get insurance-fund)
+)
+
+(define-read-only (calculate-premium
+        (token-id uint)
+        (policy-type (string-ascii 20))
+        (duration-blocks uint)
+    )
+    (match (map-get? tokens token-id)
+        token-data (let (
+                (base-premium u100000)
+                (coverage-multiplier (if (is-eq policy-type "basic")
+                    u2
+                    (if (is-eq policy-type "comprehensive")
+                        u5
+                        u10
+                    )
+                ))
+            )
+            (some {
+                premium-cost: (* base-premium coverage-multiplier
+                    (/ duration-blocks u52560)
+                ),
+                coverage-amount: (* (get weight token-data) coverage-multiplier u1000),
+            })
+        )
+        none
+    )
+)
+
+(define-read-only (is-policy-active (token-id uint))
+    (match (map-get? insurance-policies token-id)
+        policy (and
+            (get active policy)
+            (< stacks-block-height
+                (+ (get start-block policy) (get duration-blocks policy))
+            )
+        )
+        false
+    )
+)
+
+(define-read-only (get-policy-expiry-block (token-id uint))
+    (match (map-get? insurance-policies token-id)
+        policy (some (+ (get start-block policy) (get duration-blocks policy)))
+        none
+    )
+)
+
+(define-private (get-pending-claim (token-id uint))
+    (fold check-pending-claim
+        (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10) ;; Check recent claims
+        { target-token: token-id, found: none }
+    )
+)
+
+(define-private (check-pending-claim
+        (claim-id uint)
+        (acc { target-token: uint, found: (optional uint) })
+    )
+    (if (is-some (get found acc))
+        acc
+        (match (map-get? insurance-claims claim-id)
+            claim (if (and
+                    (is-eq (get token-id claim) (get target-token acc))
+                    (not (get processed claim))
+                )
+                { target-token: (get target-token acc), found: (some claim-id) }
+                acc
+            )
+            acc
+        )
     )
 )
