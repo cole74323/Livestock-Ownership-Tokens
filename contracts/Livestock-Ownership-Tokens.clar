@@ -18,6 +18,7 @@
 (define-constant err-claim-already-made (err u116))
 (define-constant err-insurance-expired (err u117))
 (define-constant err-invalid-coverage (err u118))
+(define-constant err-not-approved (err u119))
 
 (define-data-var token-id-nonce uint u1)
 (define-data-var contract-paused bool false)
@@ -511,24 +512,29 @@
                     u10 ;; premium type
                 )
             ))
-            (premium-cost (* base-premium coverage-multiplier
-                (/ duration-blocks u52560) ;; Scale by years
+            (premium-cost (* base-premium coverage-multiplier (/ duration-blocks u52560)
+                ;; Scale by years
             ))
             (coverage-amount (* (get weight token-data) coverage-multiplier u1000))
         )
         (asserts! (is-eq (get owner token-data) tx-sender) err-not-token-owner)
         (asserts! (is-none existing-policy) err-insurance-exists)
         (asserts! (> duration-blocks u0) err-invalid-input)
-        (asserts! (or (is-eq policy-type "basic")
-                     (or (is-eq policy-type "comprehensive")
-                         (is-eq policy-type "premium")))
+        (asserts!
+            (or
+                (is-eq policy-type "basic")
+                (or
+                    (is-eq policy-type "comprehensive")
+                    (is-eq policy-type "premium")
+                )
+            )
             err-invalid-input
         )
-        
+
         ;; Transfer premium to insurance fund
         (try! (stx-transfer? premium-cost tx-sender (as-contract tx-sender)))
         (var-set insurance-fund (+ (var-get insurance-fund) premium-cost))
-        
+
         ;; Create insurance policy
         (map-set insurance-policies token-id {
             policy-holder: tx-sender,
@@ -539,7 +545,7 @@
             policy-type: policy-type,
             active: true,
         })
-        
+
         (ok {
             token-id: token-id,
             coverage-amount: coverage-amount,
@@ -555,19 +561,29 @@
     )
     (let (
             (token-data (unwrap! (map-get? tokens token-id) err-token-not-found))
-            (policy (unwrap! (map-get? insurance-policies token-id) err-insurance-not-found))
+            (policy (unwrap! (map-get? insurance-policies token-id)
+                err-insurance-not-found
+            ))
             (current-claim-id (var-get claim-id-nonce))
         )
         (asserts! (is-eq (get owner token-data) tx-sender) err-not-token-owner)
         (asserts! (get active policy) err-insurance-not-found)
-        (asserts! (<= (+ (get start-block policy) (get duration-blocks policy))
-                     stacks-block-height) err-insurance-expired)
-        (asserts! (<= requested-amount (get coverage-amount policy)) err-invalid-coverage)
+        (asserts!
+            (<= (+ (get start-block policy) (get duration-blocks policy))
+                stacks-block-height
+            )
+            err-insurance-expired
+        )
+        (asserts! (<= requested-amount (get coverage-amount policy))
+            err-invalid-coverage
+        )
         (asserts! (> requested-amount u0) err-invalid-input)
-        
+
         ;; Check if claim already exists for this token
-        (asserts! (is-none (get found (get-pending-claim token-id))) err-claim-already-made)
-        
+        (asserts! (is-none (get found (get-pending-claim token-id)))
+            err-claim-already-made
+        )
+
         ;; Create insurance claim
         (map-set insurance-claims current-claim-id {
             token-id: token-id,
@@ -578,7 +594,7 @@
             approved: false,
             processed: false,
         })
-        
+
         (var-set claim-id-nonce (+ current-claim-id u1))
         (ok current-claim-id)
     )
@@ -586,42 +602,42 @@
 
 (define-public (process-insurance-claim
         (claim-id uint)
-        (approve bool)
+        (should-approve bool)
     )
     (let ((claim (unwrap! (map-get? insurance-claims claim-id) err-token-not-found)))
         (asserts! (is-eq tx-sender contract-owner) err-owner-only)
         (asserts! (not (get processed claim)) err-claim-already-made)
-        
-        (if approve
+
+        (if should-approve
             (begin
-                ;; Pay out claim from insurance fund
                 (let ((payout-amount (get claim-amount claim)))
                     (asserts! (>= (var-get insurance-fund) payout-amount)
-                        err-insufficient-funds)
-                    (try! (as-contract (stx-transfer? payout-amount
-                        tx-sender (get claimant claim))))
-                    (var-set insurance-fund (- (var-get insurance-fund) payout-amount))
-                    
-                    ;; Deactivate insurance policy after claim
+                        err-insufficient-funds
+                    )
+                    (try! (as-contract (stx-transfer? payout-amount tx-sender (get claimant claim))))
+                    (var-set insurance-fund
+                        (- (var-get insurance-fund) payout-amount)
+                    )
+
                     (match (map-get? insurance-policies (get token-id claim))
                         policy (map-set insurance-policies (get token-id claim)
-                            (merge policy { active: false }))
+                            (merge policy { active: false })
+                        )
                         false
                     )
                 )
             )
-            true ;; Claim denied, no payout
+            true
         )
-        
-        ;; Mark claim as processed
+
         (map-set insurance-claims claim-id
             (merge claim {
-                approved: approve,
+                approved: should-approve,
                 processed: true,
             })
         )
-        
-        (ok approve)
+
+        (ok should-approve)
     )
 )
 
@@ -631,7 +647,9 @@
     )
     (let (
             (token-data (unwrap! (map-get? tokens token-id) err-token-not-found))
-            (policy (unwrap! (map-get? insurance-policies token-id) err-insurance-not-found))
+            (policy (unwrap! (map-get? insurance-policies token-id)
+                err-insurance-not-found
+            ))
             (base-premium u100000)
             (coverage-multiplier (if (is-eq (get policy-type policy) "basic")
                 u2
@@ -640,18 +658,18 @@
                     u10
                 )
             ))
-            (renewal-cost (* base-premium coverage-multiplier
-                (/ additional-duration u52560)
-            ))
+            (renewal-cost (* base-premium coverage-multiplier (/ additional-duration u52560)))
         )
-        (asserts! (is-eq (get policy-holder policy) tx-sender) err-not-token-owner)
+        (asserts! (is-eq (get policy-holder policy) tx-sender)
+            err-not-token-owner
+        )
         (asserts! (get active policy) err-insurance-not-found)
         (asserts! (> additional-duration u0) err-invalid-input)
-        
+
         ;; Pay renewal premium
         (try! (stx-transfer? renewal-cost tx-sender (as-contract tx-sender)))
         (var-set insurance-fund (+ (var-get insurance-fund) renewal-cost))
-        
+
         ;; Extend policy duration
         (map-set insurance-policies token-id
             (merge policy {
@@ -659,7 +677,7 @@
                 premium-paid: (+ (get premium-paid policy) renewal-cost),
             })
         )
-        
+
         (ok true)
     )
 )
@@ -695,9 +713,7 @@
                 ))
             )
             (some {
-                premium-cost: (* base-premium coverage-multiplier
-                    (/ duration-blocks u52560)
-                ),
+                premium-cost: (* base-premium coverage-multiplier (/ duration-blocks u52560)),
                 coverage-amount: (* (get weight token-data) coverage-multiplier u1000),
             })
         )
@@ -725,15 +741,18 @@
 )
 
 (define-private (get-pending-claim (token-id uint))
-    (fold check-pending-claim
-        (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10) ;; Check recent claims
-        { target-token: token-id, found: none }
-    )
+    (fold check-pending-claim (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10) {
+        target-token: token-id,
+        found: none,
+    })
 )
 
 (define-private (check-pending-claim
         (claim-id uint)
-        (acc { target-token: uint, found: (optional uint) })
+        (acc {
+            target-token: uint,
+            found: (optional uint),
+        })
     )
     (if (is-some (get found acc))
         acc
@@ -742,10 +761,62 @@
                     (is-eq (get token-id claim) (get target-token acc))
                     (not (get processed claim))
                 )
-                { target-token: (get target-token acc), found: (some claim-id) }
+                {
+                    target-token: (get target-token acc),
+                    found: (some claim-id),
+                }
                 acc
             )
             acc
+        )
+    )
+)
+
+(define-read-only (get-approved (token-id uint))
+    (map-get? token-approvals token-id)
+)
+
+(define-public (approve
+        (token-id uint)
+        (approved principal)
+    )
+    (let ((token-data (unwrap! (map-get? tokens token-id) err-token-not-found)))
+        (asserts! (is-eq (get owner token-data) tx-sender) err-not-token-owner)
+        (map-set token-approvals token-id approved)
+        (ok true)
+    )
+)
+
+(define-public (revoke-approval (token-id uint))
+    (let ((token-data (unwrap! (map-get? tokens token-id) err-token-not-found)))
+        (asserts! (is-eq (get owner token-data) tx-sender) err-not-token-owner)
+        (map-delete token-approvals token-id)
+        (ok true)
+    )
+)
+
+(define-public (transfer-from
+        (token-id uint)
+        (from principal)
+        (to principal)
+    )
+    (let ((token-data (unwrap! (map-get? tokens token-id) err-token-not-found)))
+        (asserts! (is-eq (get owner token-data) from) err-not-token-owner)
+        (let ((is-approved (or
+                (is-eq tx-sender from)
+                (match (map-get? token-approvals token-id)
+                    ap (is-eq ap tx-sender)
+                    false
+                )
+            )))
+            (asserts! is-approved err-not-approved)
+            (try! (nft-transfer? livestock-token token-id from to))
+            (map-set tokens token-id (merge token-data { owner: to }))
+            (try! (update-user-tokens from token-id false))
+            (try! (update-user-tokens to token-id true))
+            (map-delete token-listings token-id)
+            (map-delete token-approvals token-id)
+            (ok true)
         )
     )
 )
